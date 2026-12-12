@@ -15,6 +15,12 @@ import pandas as pd
 
 from .config import Settings
 
+# BigQuery sandbox: tables live at most 60 days from creation. Stay one day under the cap, and
+# re-create a table once fewer than RECYCLE_WITHIN_DAYS days of life are left (the weekly
+# schedule gives about three chances in that window).
+SANDBOX_KEEP_DAYS = 59
+RECYCLE_WITHIN_DAYS = 21
+
 # Logical column types shared by both backends
 RAW_POS_SCHEMA = {
     "source": "STRING",
@@ -95,6 +101,10 @@ class Warehouse(ABC):
     def keep_alive(self, table: str) -> str | None:
         """Push back a table's expiry if the warehouse expires tables. No-op locally."""
         return None
+
+    def recycle_if_expiring(self, table: str, preserve_rows: bool = False) -> bool:
+        """Re-create a table that is close to expiring, so it gets a fresh lifetime. No-op locally."""
+        return False
 
     def close(self) -> None:  # pragma: no cover - trivial
         pass
@@ -234,18 +244,62 @@ class BigQueryWarehouse(Warehouse):
         return len(out)
 
     def keep_alive(self, table: str) -> str | None:
-        """BigQuery sandbox: every table expires 60 days after creation and the expiry cannot be
-        set beyond 60 days without billing (tested: HTTP 403). Tables that are not re-created
-        (raw tables skipped as unchanged, the append-only load_log) get their expiry pushed
-        back to now + 59 days on each run, so the weekly refresh keeps them alive."""
+        """BigQuery sandbox: a table may live at most 60 days *from its creation*, and an expiry
+        set beyond that is refused (HTTP 403 "Table expiration time must be less than 60 days
+        while in sandbox mode"). So the expiry can only be pushed out on the first days of a
+        table's life; after that it is already at the cap and this is a no-op. Tables that
+        cannot be extended any more are re-created by recycle_if_expiring() before they expire.
+        Returns the new expiry date, or None when nothing was changed."""
         from datetime import datetime, timedelta, timezone
 
         t = self.client.get_table(f"{self.project}.{self.raw}.{table}")
         if t.expires is None:  # billing-enabled project: nothing expires
             return None
-        t.expires = datetime.now(timezone.utc) + timedelta(days=59)
+        target = min(datetime.now(timezone.utc) + timedelta(days=SANDBOX_KEEP_DAYS),
+                     t.created + timedelta(days=SANDBOX_KEEP_DAYS))
+        if target <= t.expires + timedelta(hours=1):  # already at the sandbox cap
+            return None
+        t.expires = target
         self.client.update_table(t, ["expires"])
         return t.expires.strftime("%Y-%m-%d")
+
+    def recycle_if_expiring(self, table: str, preserve_rows: bool = False) -> bool:
+        """Re-create a raw table whose sandbox expiry is within RECYCLE_WITHIN_DAYS, so it gets a
+        fresh 60-day life (the only way to extend it past creation + 60 days).
+
+        preserve_rows=False (source tables, rebuilt from the SAMA files by the next load) just
+        drops the table. preserve_rows=True (the append-only load_log) copies it to
+        <table>__recycle, drops the original and copies it back; a leftover __recycle copy from
+        an interrupted run is restored first, so no log rows are lost. Returns True if recycled."""
+        from datetime import datetime, timedelta, timezone
+
+        from google.api_core.exceptions import NotFound
+
+        ref = f"{self.project}.{self.raw}.{table}"
+        tmp = f"{ref}__recycle"
+        try:
+            t = self.client.get_table(ref)
+        except NotFound:
+            if preserve_rows:  # interrupted earlier: put the copy back
+                try:
+                    self.client.get_table(tmp)
+                except NotFound:
+                    return False
+                self.client.copy_table(tmp, ref).result()
+                self.client.delete_table(tmp, not_found_ok=True)
+                return True
+            return False
+        if t.expires is None or t.expires - datetime.now(timezone.utc) > timedelta(days=RECYCLE_WITHIN_DAYS):
+            return False
+        if preserve_rows:
+            self.client.copy_table(ref, tmp).result()
+            self.client.delete_table(ref)
+            self.client.copy_table(tmp, ref).result()
+            self.client.delete_table(tmp, not_found_ok=True)
+        else:
+            self.client.delete_table(ref)
+        self._datasets.add(self.raw)
+        return True
 
     def query_df(self, sql: str) -> pd.DataFrame:
         rows = self.client.query(sql).result()

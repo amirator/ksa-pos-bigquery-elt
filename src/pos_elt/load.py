@@ -60,6 +60,13 @@ def load_all(wh: Warehouse, force: bool = False) -> tuple[list[dict], bool]:
     wh.ensure_dataset(wh.raw)
     log: list[dict] = []
     ok = True
+    # BigQuery sandbox tables cannot live past creation + 60 days: drop raw tables that are about
+    # to expire, so the checks below reload them from the files into brand-new tables.
+    recycled = [m["raw_table"] for m in DATASETS.values() if wh.recycle_if_expiring(m["raw_table"])]
+    if wh.recycle_if_expiring("hijri_calendar"):
+        recycled.append("hijri_calendar")
+    if recycled:
+        print(f"[load] recycled (sandbox expiry near): {', '.join(recycled)}")
     for key, meta in DATASETS.items():
         started = datetime.now(timezone.utc)
         path = RAW / f"{meta['dataset_id']}.csv"
@@ -91,6 +98,8 @@ def load_all(wh: Warehouse, force: bool = False) -> tuple[list[dict], bool]:
     log.append(_log_row(run_id, "calendar", "hijri_calendar", "", n, "loaded", "ok", wh.kind, started))
     print(f"[load] {'hijri_calendar':<16} {n:>7,} rows -> {wh.raw}.hijri_calendar")
 
+    if wh.recycle_if_expiring("load_log", preserve_rows=True):
+        print("[load] load_log re-created with its history (sandbox expiry near)")
     wh.load_dataframe("load_log", pd.DataFrame(log), LOAD_LOG_SCHEMA, mode="append")
     wh.keep_alive("load_log")
     return log, ok

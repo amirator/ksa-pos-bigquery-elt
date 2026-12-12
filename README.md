@@ -49,7 +49,7 @@ KAPSARC public API ──► Python loader ──────────► raw
 
 **Built for the free BigQuery sandbox.** The sandbox needs no card, but it allows no DML (`INSERT/UPDATE/DELETE/MERGE`) and no streaming, and every table expires after 60 days. So the pipeline handles it like this:
 - **Writes:** every write is a **load job** (`WRITE_TRUNCATE` / `WRITE_APPEND`), and dbt uses only `table` and `view` materialisations (DDL). A test fails the build if anyone adds DML or an incremental model.
-- **Expiry:** tables that dbt re-creates get a fresh 60 days on every run. Raw tables skipped as unchanged, and the append-only `load_log`, get their expiry moved to now + 59 days. Setting it beyond 60 days is refused without billing (HTTP 403, tested).
+- **Expiry:** the sandbox lets a table live 60 days from its creation, and any expiry beyond that is refused (HTTP 403). Tables that dbt re-creates get a fresh life on every run. A raw table cannot be extended after its first days, so the loader re-creates it instead: when a raw table has fewer than 21 days left, it is dropped and reloaded from the SAMA file into a new table, and `load_log` is copied to a new table with its history. An earlier version pushed the expiry to now + 59 days on every run. That was refused from the second day on, and the weekly cloud job failed on 23 Nov, 30 Nov and 7 Dec 2026 (the DuckDB and emulator jobs stayed green). The fix is covered by `tests/test_sandbox_expiry.py`, which uses a fake client that applies the same rule; it has not yet been confirmed by a run on real BigQuery.
 - **Go-live fix:** the first real run showed that BigQuery reserves column names starting with `_FILE_`, so the raw lineage columns are `src_file_sha256` and `loaded_at`. The failed attempt is still recorded in `pos_raw.load_log`.
 
 ![BigQuery job log](docs/img/bigquery_ci_run.png)
@@ -97,7 +97,7 @@ A snapshot of both CSVs is committed in `data/raw/` (with hashes in `manifest.js
 
 ## Limitations
 
-* **Free sandbox, not a production setup:** it has a 10 GiB lifetime storage cap and 60-day table expiry (handled above), and it is a single-person project with a service-account key rather than keyless auth. The emulator used in CI is close to real BigQuery but not identical. It needs two small shims (`src/pos_elt/dbt_runner.py`, emulator target only), and the 6 join-heavy tests are skipped on it; they run on DuckDB and on real BigQuery.
+* **Free sandbox, not a production setup:** it has a 10 GiB lifetime storage cap and 60-day table expiry (handled above, by re-creating tables rather than extending them), and it is a single-person project with a service-account key rather than keyless auth. The emulator used in CI is close to real BigQuery but not identical. It needs two small shims (`src/pos_elt/dbt_runner.py`, emulator target only), and the 6 join-heavy tests are skipped on it; they run on DuckDB and on real BigQuery.
 * **Data lag:** the KAPSARC mirror ends at the week of 2026-03-22, so a weekly refresh only picks up new weeks when KAPSARC publishes them.
 * **Scope:** card POS terminals only; cash and e-commerce are not included. Sector trends are not modelled here (release B changed the sector taxonomy); city and national series are stitched A→B.
 * GitHub disables cron on repos with no activity for 60 days. If that happens, re-enable the workflow. The BigQuery tables would then expire within about 60 days of the last run.
